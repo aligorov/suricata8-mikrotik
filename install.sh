@@ -756,8 +756,12 @@ install_native_evebox() {
   fi
 
   write_evebox_yaml "/etc/evebox/evebox.yaml" "true"
+  local evebox_opts=""
+  if [[ "$DRY_RUN" != "true" ]] && ! grep -Eqs -- '--config|-c([[:space:]]|=)' /lib/systemd/system/evebox.service /usr/lib/systemd/system/evebox.service 2>/dev/null; then
+    evebox_opts="-c /etc/evebox/evebox.yaml"
+  fi
   write_file_content "/etc/default/evebox" "0644" \
-    "EVEBOX_OPTS=\"-c /etc/evebox/evebox.yaml\""
+    "EVEBOX_OPTS=\"${evebox_opts}\""
   grant_suricata_log_read_access "evebox"
 
   run_cmd systemctl daemon-reload

@@ -478,16 +478,12 @@ EOF
 write_mikrotik_sensor_yaml() {
   local dest_yaml="$1"
   local sensor_cfg
-  # Only override top-level sections we deliberately replace (never replace
-  # top-level app-layer here, or other protocols like http/dns/smb get wiped).
+  # Only override top-level sections we deliberately replace:
+  # - Never replace top-level 'vars' (that wipes HTTP_SERVERS, HTTP_PORTS, VXLAN_PORTS, etc.)
+  # - Never replace top-level 'app-layer' (that wipes http/dns/smb parsers)
   sensor_cfg="$(cat <<EOF
 %YAML 1.1
 ---
-vars:
-  address-groups:
-    HOME_NET: "$HOME_NET"
-    EXTERNAL_NET: "!\$HOME_NET"
-
 default-rule-path: /var/lib/suricata/rules
 rule-files:
   - suricata.rules
@@ -563,6 +559,30 @@ EOF
   write_file_content "$dest_yaml" "0644" "$sensor_cfg"
 }
 
+patch_home_net_in_yaml() {
+  local main_yaml="$1"
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would set HOME_NET=\"$HOME_NET\" in $main_yaml"
+    return 0
+  fi
+  [[ -f "$main_yaml" ]] || die "Suricata config not found: $main_yaml"
+  local tmp_yaml
+  tmp_yaml="$(mktemp "${main_yaml}.XXXXXX")"
+  HOME_NET_VAL="$HOME_NET" awk '
+    !done && $0 ~ /^[[:space:]]*HOME_NET:/ {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, 1, RLENGTH)
+      printf "%sHOME_NET: \"%s\"\n", indent, ENVIRON["HOME_NET_VAL"]
+      done = 1
+      next
+    }
+    { print }
+  ' "$main_yaml" > "$tmp_yaml"
+  chmod 0644 "$tmp_yaml"
+  chown --reference="$main_yaml" "$tmp_yaml" 2>/dev/null || true
+  mv -f -- "$tmp_yaml" "$main_yaml"
+}
+
 ensure_yaml_include() {
   local main_yaml="$1"
   local include_path="$2"
@@ -577,6 +597,7 @@ ensure_yaml_include() {
   if [[ ! -f "$backup_yaml" ]]; then
     cp -a -- "$main_yaml" "$backup_yaml"
   fi
+  patch_home_net_in_yaml "$main_yaml"
   if ! grep -qF "include: $include_path" "$main_yaml"; then
     printf '\n# Managed by %s\ninclude: %s\n' "$SCRIPT_NAME" "$include_path" >> "$main_yaml"
   fi

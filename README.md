@@ -1,39 +1,40 @@
 # suricata8-mikrotik
 
-Автономный установщик **Suricata 8.0** (+ опционально **EveBox SQLite** и **CrowdSec Engine**) для выделенной **x64 Linux VM** в связке с **MikroTik RouterOS 7** и [`mikrotik-mcp-server`](https://github.com/aligorov/mikrotik-mcp-server).
+Автономный установщик **Suricata 8.0** (+ опционально **EveBox SQLite** и **CrowdSec Engine**) для **x64 Linux VM** и **Proxmox VE LXC (CT)** в связке с **MikroTik RouterOS 7** и [`mikrotik-mcp-server`](https://github.com/aligorov/mikrotik-mcp-server).
 
 ---
 
 ## Быстрый старт (одна команда)
 
-### 1. Полный NSM-стек на x64 VM (Suricata 8 + EveBox SQLite + CrowdSec)
-Подходит для **Ubuntu 22.04/24.04+** и **Debian 12/13** (через Docker Compose):
+### 1. Proxmox VE LXC (CT) или KVM VM на Ubuntu 24.04 / 26.04 / Debian 13 (Нативно, без Docker)
+Рекомендуемый вариант для **PVE LXC CT** (`ubuntu-24.04-standard`, `ubuntu-26.04-standard` или Debian 13):
+ставятся нативные пакеты и `systemd`-сервисы (**Suricata 8** из `ppa:oisf/suricata-stable` + **EveBox SQLite** + **CrowdSec Engine** без локального firewall-bouncer):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/install.sh | sudo bash -s -- \
+  -i eth1 --mode native --with-evebox --with-crowdsec
+```
+
+> На **Ubuntu 26.04 (`resolute`)** Suricata 8 ставится напрямую из `ppa:oisf/suricata-stable`, а для CrowdSec скрипт проверяет наличие пакета в `resolute` и при необходимости автоматически переключает источник PackageCloud на совместимую ветку `noble`.
+
+### 2. Полный NSM-стек в Docker Compose (KVM VM / Debian 12 Bookworm)
+Подходит для **Ubuntu 22.04/24.04/26.04** и **Debian 12/13** (на Debian 12 в `bookworm-backports` есть только Suricata 7, поэтому `--mode auto` сам выбирает `jasonish/suricata:8.0`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/install.sh | sudo bash -s -- \
   -i ens19 --mode docker --with-evebox --with-crowdsec
 ```
 
-### 2. Нативная установка Suricata 8 (без Docker)
-Работает на **Ubuntu 22.04/24.04+** (`ppa:oisf/suricata-stable`) и **Debian 13 Trixie** (`trixie-backports`):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/install.sh | sudo bash -s -- \
-  -i ens19 --mode native
-```
-
-> **Почему на Debian 12 используется Docker?** В `bookworm-backports` доступна только Suricata 7.x, поэтому в режиме `--mode auto` скрипт на Debian 12 автоматически выбирает `jasonish/suricata:8.0`.
-
 ### 3. Удалённый роутер через VXLAN (вместо TZSP)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/install.sh | sudo bash -s -- \
-  --mode docker --vxlan-remote 10.10.20.1 --vxlan-vni 100 --with-evebox --with-crowdsec
+  --mode native --vxlan-remote 10.10.20.1 --vxlan-vni 100 --with-evebox --with-crowdsec
 ```
 
 ### Предпросмотр без изменений (`--dry-run`)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/install.sh | bash -s -- \
-  -i ens19 --mode docker --with-evebox --with-crowdsec --dry-run
+  -i eth1 --mode native --with-evebox --with-crowdsec --dry-run
 ```
 
 ---
@@ -45,13 +46,32 @@ curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/in
    - `flow.memcap`, `stream.memcap` и `stream.reassembly.memcap` подбираются автоматически по объёму RAM хоста (`/proc/meminfo`).
    - Правила **ET Open** скачиваются через `suricata-update`, конфиг проверяется через `suricata -T` до запуска сервиса.
    - Настраивается ежедневное обновление правил через systemd timer (`03:15`) и ротация логов с `SIGHUP`.
-2. **Сетевой тюнинг (`suricata-nic-tune@<iface>.service`):**
-   - Поднимает интерфейс захвата в `promisc on` и отключает `gro`, `lro`, `tso`, `gso`, `rxvlan`, `txvlan` через `ethtool`, чтобы NIC не склеивал пакеты > 1500 байт перед `AF_PACKET`.
+2. **Определение LXC (CT) и сетевой тюнинг:**
+   - На VM и **Privileged CT** создаётся `suricata-nic-tune@<iface>.service` (`promisc on`, отключение `gro`, `lro`, `tso`, `gso`, `rxvlan`, `txvlan` через `ethtool`).
+   - В **Unprivileged LXC** скрипт автоматически пропускает недоступные вызовы `ethtool` внутри CT и выводит команды настройки для PVE-хоста.
 3. **Опционально EveBox (`--with-evebox`):**
-   - `jasonish/evebox:latest` со встроенным SQLite (`retention.days: 7`) и REST API / Web UI на `127.0.0.1:5636`.
+   - В `native` — `evebox` из `evebox.org/files/debian` (`EVEBOX_OPTS="-c /etc/evebox/evebox.yaml"`), добавление пользователя `evebox` в группы `suricata`/`adm`, SQLite с retention по умолчанию 7 дней, бинд на `127.0.0.1:5636`.
+   - В `docker` — `jasonish/evebox:latest` с тем же SQLite-конфигом.
 4. **Опционально CrowdSec (`--with-crowdsec`):**
-   - `crowdsecurity/crowdsec:latest` с коллекцией `crowdsecurity/suricata` и привязкой к `eve.json`.
-   - При передаче `--ingest-url` и `--ingest-token-file` сразу настраивает `notification-http` и `profiles.yaml` для отправки подтверждённых алертов в `mikrotik-mcp-server`.
+   - В `native` и `docker` — только движок CrowdSec + коллекция `crowdsecurity/suricata` (без локального firewall-bouncer, так как блокировкой управляет MikroTik).
+   - При передаче `--ingest-url` и `--ingest-token-file` сразу настраивает `notifications/http.yaml` и `profiles.yaml` для отправки подтверждённых алертов в `mikrotik-mcp-server`.
+
+---
+
+## Настройка Proxmox VE (PVE) для LXC CT
+
+1. **Шаблон и ресурсы CT:** `ubuntu-24.04-standard` или `ubuntu-26.04-standard`, `2–4 vCPU`, `4+ GB RAM`, 2 сетевых интерфейса (`eth0` — управление с IP, `eth1` — чистый SPAN-порт **без IP** и с выключенным Firewall). Предпочтителен **Privileged CT** (`Unprivileged: No`).
+2. **Бридж SPAN на PVE-хосте (`/etc/network/interfaces`):** отключите MAC learning на порту бриджа (иначе Linux bridge режет чужой unicast) и hardware offloads на физическом SPAN-порту:
+   ```text
+   auto vmbr1
+   iface vmbr1 inet manual
+           bridge-ports enp2s0
+           bridge-stp off
+           bridge-fd 0
+           up ip link set dev enp2s0 promisc on
+           up ethtool -K enp2s0 gro off lro off tso off gso off || true
+           up ip link set dev enp2s0 learning off
+   ```
 
 ---
 
@@ -71,7 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/in
 | `--ingest-url <url>` | — | URL вебхука (например `http://<mcp>:3000/api/ingest/alerts`) |
 | `--ingest-token-file <path>` | — | Путь к файлу с Bearer-токеном для `http.yaml` |
 | `--vxlan-remote <ip>` | — | IP удалённого MikroTik для зеркала через VXLAN |
-| `--vxlan-local <ip>` | — | Локальный IP VTEP на VM (опционально) |
+| `--vxlan-local <ip>` | — | Локальный IP VTEP на хосте (опционально) |
 | `--vxlan-vni <id>` | `100` | VNI для VXLAN |
 | `--vxlan-port <port>` | `4789` | UDP-порт VXLAN |
 | `--no-offload-service` | выкл | Не создавать systemd-юнит отключения NIC offloads |
@@ -83,9 +103,9 @@ curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/in
 ## Настройка стороны MikroTik RouterOS 7
 
 * **Рекомендуется (в одной L2-сети / одном гипервизоре):** аппаратный **Switch Port Mirroring** (`/interface/ethernet/switch`) или зеркало порта vSwitch гипервизора **до NAT** (со стороны LAN/bridge), чтобы не отключать `FastTrack` и `L3HW` и видеть реальные внутренние IP.
-* **Удалённый роутер:** VXLAN до x64 VM вместо TZSP (на стандартном MTU 1500 TZSP фрагментируется и теряет TCP-сессии):
+* **Удалённый роутер:** VXLAN до сенсора вместо TZSP (на стандартном MTU 1500 TZSP фрагментируется и теряет TCP-сессии):
   ```rsc
-  /interface/vxlan/add name=vxlan-suricata vni=100 remote-ip=<VM_IP> port=4789
+  /interface/vxlan/add name=vxlan-suricata vni=100 remote-ip=<SENSOR_IP> port=4789
   ```
 
 ---
@@ -94,7 +114,12 @@ curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/in
 
 ```bash
 # Проверка оффлоадов на интерфейсе захвата
-ethtool -k ens19 | grep -E 'generic-receive|large-receive'
+ethtool -k eth1 | grep -E 'generic-receive|large-receive'
+
+# Native (Ubuntu 24.04 / 26.04 / PVE CT)
+systemctl status suricata evebox crowdsec
+journalctl -u evebox -n 40 | grep -i password
+cscli metrics && cscli alerts list
 
 # Docker-режим
 docker compose -f /opt/suricata-sensor/docker-compose.yml ps

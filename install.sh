@@ -3,10 +3,11 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # ==============================================================================
-# Suricata 8.0 Automated Installer for Dedicated x64 Linux Sensor VM
+# Suricata 8.0 Automated Installer for x64 Linux VM or Proxmox VE LXC (CT)
 # Supports:
-#   - Native OS install: Ubuntu (22.04/24.04+ via ppa:oisf/suricata-stable)
-#                        Debian 13 Trixie (via trixie-backports)
+#   - Native OS install: Ubuntu 22.04/24.04/26.04 (ppa:oisf/suricata-stable)
+#                        Debian 13 Trixie (trixie-backports)
+#     (+ optional native EveBox SQLite & CrowdSec Engine)
 #   - Docker Compose stack: Any Ubuntu/Debian x64 (incl. Debian 12 Bookworm)
 #     using jasonish/suricata:8.0 (+ optional EveBox SQLite & CrowdSec Engine)
 # ==============================================================================
@@ -48,6 +49,8 @@ DRY_RUN="false"
 OS_ID=""
 OS_CODENAME=""
 OS_PRETTY=""
+IS_LXC="false"
+IS_LXC_UNPRIVILEGED="false"
 HOST_RAM_MB=4096
 FLOW_MEMCAP="256mb"
 STREAM_MEMCAP="256mb"
@@ -71,25 +74,25 @@ usage() {
   cat <<EOF
 Usage: sudo ./$SCRIPT_NAME [OPTIONS]
 
-Automated Suricata 8.0 installer for a dedicated x64 VM sensor (SPAN or VXLAN).
+Automated Suricata 8.0 installer for an x64 VM or Proxmox VE LXC (CT) sensor.
 
 Core options:
   -i, --iface <name>          Capture interface (e.g. ens19, eth1, vxlan100).
                               Required if host has multiple non-loopback NICs.
       --mode <auto|native|docker>
                               Install mode (default: auto).
-                              auto: native on Ubuntu/Debian 13; docker on Debian 12
-                              or when --with-evebox / --with-crowdsec is set.
+                              auto: native on Ubuntu 22.04/24.04/26.04 & Debian 13;
+                              docker on Debian 12 (bookworm ships Suricata 7).
       --home-net <cidr_list>  Suricata HOME_NET (default: $HOME_NET)
       --dry-run               Print planned commands without modifying the host.
       --allow-non-x64         Allow running on non-x86_64 architectures.
   -h, --help                  Show this help and exit.
 
-Docker NSM stack options (--mode docker):
+NSM stack options (work in BOTH native and docker modes):
       --stack-dir <path>      Docker Compose directory (default: $STACK_DIR)
       --with-evebox           Deploy EveBox (SQLite datastore + REST API/UI)
-      --evebox-bind <ip>      Host bind IP for EveBox (default: $EVEBOX_BIND)
-      --evebox-port <port>    Host port for EveBox (default: $EVEBOX_PORT)
+      --evebox-bind <ip>      Bind IP for EveBox (default: $EVEBOX_BIND)
+      --evebox-port <port>    Port for EveBox (default: $EVEBOX_PORT)
       --evebox-days <days>    EveBox SQLite retention days (default: $EVEBOX_RETENTION_DAYS)
       --with-crowdsec         Deploy CrowdSec Engine (crowdsecurity/suricata)
       --ingest-url <url>      Optional mikrotik-mcp-gateway /api/ingest/alerts URL
@@ -105,14 +108,14 @@ NIC tuning:
       --no-offload-service    Skip systemd unit disabling GRO/LRO/TSO/GSO + promisc
 
 Examples:
-  # 1. Native Suricata 8 on Ubuntu 24.04 with SPAN mirror on ens19
-  sudo ./$SCRIPT_NAME -i ens19 --mode native
+  # 1. Native Suricata 8 + EveBox + CrowdSec on Ubuntu 24.04/26.04 or PVE LXC CT
+  sudo ./$SCRIPT_NAME -i eth1 --mode native --with-evebox --with-crowdsec
 
-  # 2. Full x64 NSM stack (Suricata 8 + EveBox SQLite + CrowdSec) via Docker
+  # 2. Full NSM stack via Docker Compose (Debian 12 or KVM VM)
   sudo ./$SCRIPT_NAME -i ens19 --mode docker --with-evebox --with-crowdsec
 
   # 3. Remote MikroTik mirror over VXLAN (UDP 4789)
-  sudo ./$SCRIPT_NAME --mode docker --vxlan-remote 10.10.20.1 --vxlan-vni 100 --with-evebox
+  sudo ./$SCRIPT_NAME --mode native --vxlan-remote 10.10.20.1 --vxlan-vni 100 --with-evebox
 EOF
 }
 
@@ -215,6 +218,37 @@ parse_args() {
   done
 }
 
+detect_lxc_environment() {
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    if [[ "$(systemd-detect-virt --container 2>/dev/null || true)" == "lxc" ]]; then
+      IS_LXC="true"
+    fi
+  fi
+  if [[ "$IS_LXC" != "true" && -r /proc/1/environ ]] && tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -q '^container=lxc$'; then
+    IS_LXC="true"
+  fi
+  if [[ "$IS_LXC" == "true" && -r /proc/self/uid_map ]]; then
+    local host_uid_base
+    host_uid_base="$(awk 'NR==1 {print $2}' /proc/self/uid_map 2>/dev/null || echo 0)"
+    if [[ "$host_uid_base" != "0" ]]; then
+      IS_LXC_UNPRIVILEGED="true"
+    fi
+  fi
+
+  if [[ "$IS_LXC" == "true" ]]; then
+    log "Detected LXC container environment (unprivileged=$IS_LXC_UNPRIVILEGED)."
+    if [[ "$IS_LXC_UNPRIVILEGED" == "true" ]]; then
+      if [[ "$DISABLE_OFFLOADS" == "true" ]]; then
+        warn "Unprivileged LXC cannot modify host bridge/NIC offloads; disabling in-CT offload service (apply ethtool + learning off on the PVE host!)."
+        DISABLE_OFFLOADS="false"
+      fi
+      if [[ -n "$VXLAN_REMOTE" ]]; then
+        warn "Creating VXLAN inside unprivileged LXC requires CAP_NET_ADMIN and vxlan module loaded on PVE host; consider creating VXLAN on PVE host or using a privileged CT."
+      fi
+    fi
+  fi
+}
+
 check_environment() {
   if [[ "$DRY_RUN" != "true" && "${EUID:-$(id -u)}" -ne 0 ]]; then
     die "Please run as root (e.g. sudo ./$SCRIPT_NAME ...)"
@@ -236,20 +270,12 @@ check_environment() {
     die "/etc/os-release not found; unsupported OS."
   fi
 
+  detect_lxc_environment
+
   case "$MODE" in
     auto|native|docker) ;;
     *) die "Invalid --mode '$MODE'. Expected: auto, native, or docker." ;;
   esac
-
-  if [[ "$WITH_EVEBOX" == "true" || "$WITH_CROWDSEC" == "true" ]]; then
-    if [[ "$MODE" == "native" ]]; then
-      die "--with-evebox and --with-crowdsec require --mode docker (or --mode auto)."
-    fi
-    if [[ "$MODE" == "auto" ]]; then
-      log "EveBox/CrowdSec requested: selecting --mode docker."
-      MODE="docker"
-    fi
-  fi
 
   if [[ "$MODE" == "auto" ]]; then
     case "$OS_ID:$OS_CODENAME" in
@@ -260,7 +286,11 @@ check_environment() {
         MODE="native"
         ;;
       debian:bookworm)
-        log "Debian 12 (bookworm) backports only ship Suricata 7; switching to --mode docker (Suricata 8.0)."
+        if [[ "$IS_LXC" == "true" ]]; then
+          warn "Running inside LXC on Debian 12 (bookworm): bookworm only has Suricata 7 natively, and Docker-in-LXC is discouraged. Prefer an Ubuntu 24.04/26.04 or Debian 13 CT."
+        else
+          log "Debian 12 (bookworm) backports only ship Suricata 7; switching to --mode docker (Suricata 8.0)."
+        fi
         MODE="docker"
         ;;
       *)
@@ -270,9 +300,13 @@ check_environment() {
     esac
   fi
 
+  if [[ "$MODE" == "docker" && "$IS_LXC" == "true" ]]; then
+    warn "Docker inside Proxmox LXC requires nesting=1 and adds veth->docker0 overhead for AF_PACKET. Native mode on Ubuntu 24.04/26.04 or Debian 13 CT is strongly recommended."
+  fi
+
   if [[ "$MODE" == "native" ]]; then
     if [[ "$OS_ID" == "debian" && "$OS_CODENAME" == "bookworm" ]]; then
-      die "Debian 12 (bookworm) bookworm-backports ships Suricata 7, not Suricata 8. Use --mode docker."
+      die "Debian 12 (bookworm) bookworm-backports ships Suricata 7, not Suricata 8. Use --mode docker (on VM) or an Ubuntu 24.04/26.04 / Debian 13 CT."
     fi
     if [[ "$OS_ID" != "ubuntu" && "$OS_ID" != "debian" ]]; then
       die "Native mode supports Ubuntu and Debian 13 (trixie). Use --mode docker on '$OS_ID'."
@@ -560,6 +594,181 @@ verify_suricata_version_8() {
   log "Verified Suricata version: $ver_line"
 }
 
+write_evebox_yaml() {
+  local dest_yaml="$1"
+  local include_http="${2:-false}"
+  local http_block=""
+  if [[ "$include_http" == "true" ]]; then
+    http_block="$(cat <<EOF
+
+http:
+  host: "$EVEBOX_BIND"
+  port: $EVEBOX_PORT
+EOF
+)"
+  fi
+
+  local evebox_cfg
+  evebox_cfg="$(cat <<EOF
+data-directory: /var/lib/evebox${http_block}
+database:
+  type: sqlite
+  retention:
+    days: $EVEBOX_RETENTION_DAYS
+input:
+  enabled: true
+  paths:
+    - "/var/log/suricata/eve.json"
+EOF
+)"
+  write_file_content "$dest_yaml" "0644" "$evebox_cfg"
+}
+
+write_crowdsec_pipeline() {
+  local cs_cfg_dir="$1"
+  run_cmd mkdir -p "$cs_cfg_dir/acquis.d" "$cs_cfg_dir/notifications"
+
+  local acquis_cfg
+  acquis_cfg="$(cat <<'EOF'
+filenames:
+  - /var/log/suricata/eve.json
+labels:
+  type: suricata
+EOF
+)"
+  write_file_content "$cs_cfg_dir/acquis.d/suricata.yaml" "0644" "$acquis_cfg"
+
+  if [[ -n "$INGEST_URL" ]]; then
+    local headers_block="  Content-Type: application/json"
+    if [[ -n "$INGEST_TOKEN_FILE" && "$DRY_RUN" != "true" ]]; then
+      local token_val
+      token_val="$(tr -d '\r\n' < "$INGEST_TOKEN_FILE")"
+      headers_block+=$'\n'"  Authorization: \"Bearer ${token_val}\""
+    elif [[ -n "$INGEST_TOKEN_FILE" ]]; then
+      headers_block+=$'\n'"  Authorization: \"Bearer <FROM_TOKEN_FILE>\""
+    fi
+
+    local http_notif
+    http_notif="$(cat <<EOF
+type: http
+name: mikrotik_mcp_ingest
+log_level: info
+format: |
+  {
+    "version": 1,
+    "source": "crowdsec-lapi",
+    "alerts": {{ . | toJson }}
+  }
+url: $INGEST_URL
+method: POST
+headers:
+${headers_block}
+timeout: 10s
+EOF
+)"
+    write_file_content "$cs_cfg_dir/notifications/http.yaml" "0600" "$http_notif"
+
+    if [[ "$DRY_RUN" != "true" && -f "$cs_cfg_dir/profiles.yaml" ]] && ! grep -qF "mikrotik_mcp_ingest" "$cs_cfg_dir/profiles.yaml"; then
+      log "Prepending mikrotik_mcp_ingest notification to CrowdSec profiles.yaml..."
+      local prof_tmp
+      prof_tmp="$(mktemp "${cs_cfg_dir}/profiles.yaml.XXXXXX")"
+      {
+        cat <<'EOF'
+name: mikrotik_mcp_alert_forward
+filters:
+  - Alert.Remediation == true && Alert.GetScope() == "Ip"
+notifications:
+  - mikrotik_mcp_ingest
+on_success: continue
+---
+EOF
+        cat "$cs_cfg_dir/profiles.yaml"
+      } > "$prof_tmp"
+      chmod 0644 "$prof_tmp"
+      mv -f -- "$prof_tmp" "$cs_cfg_dir/profiles.yaml"
+    fi
+  fi
+}
+
+grant_suricata_log_read_access() {
+  local target_user="$1"
+  [[ "$DRY_RUN" != "true" ]] || return 0
+  if id "$target_user" >/dev/null 2>&1; then
+    if getent group suricata >/dev/null 2>&1; then
+      usermod -aG suricata "$target_user" || true
+    fi
+    if getent group adm >/dev/null 2>&1; then
+      usermod -aG adm "$target_user" || true
+    fi
+  fi
+}
+
+resolve_crowdsec_repo_suite() {
+  local distro="$OS_ID"
+  local suite="$OS_CODENAME"
+  local probe_url="https://packagecloud.io/crowdsec/crowdsec/${distro}/dists/${suite}/Release"
+  if curl -fsSLI --max-time 8 "$probe_url" >/dev/null 2>&1; then
+    printf '%s\n' "$suite"
+    return 0
+  fi
+  if [[ "$distro" == "ubuntu" ]]; then
+    warn "CrowdSec PackageCloud suite '$suite' not found; falling back to 'noble' (compatible with Ubuntu 26.04)."
+    printf 'noble\n'
+    return 0
+  fi
+  warn "CrowdSec PackageCloud suite '$suite' not found; falling back to 'bookworm'."
+  printf 'bookworm\n'
+}
+
+install_native_evebox() {
+  log "Installing EveBox natively from evebox.org APT repository..."
+  if [[ "$DRY_RUN" != "true" ]]; then
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://evebox.org/files/debian/evebox.asc" -o /etc/apt/keyrings/evebox.asc
+    chmod a+r /etc/apt/keyrings/evebox.asc
+    printf 'deb [signed-by=/etc/apt/keyrings/evebox.asc] https://evebox.org/files/debian stable main\n' \
+      > /etc/apt/sources.list.d/evebox.list
+    apt-get update
+    apt-get install -y --no-install-recommends evebox
+  else
+    log "[DRY-RUN] Would add evebox.org apt repo and install evebox"
+  fi
+
+  write_evebox_yaml "/etc/evebox/evebox.yaml" "true"
+  write_file_content "/etc/default/evebox" "0644" \
+    "EVEBOX_OPTS=\"-c /etc/evebox/evebox.yaml\""
+  grant_suricata_log_read_access "evebox"
+
+  run_cmd systemctl daemon-reload
+  run_cmd systemctl enable evebox.service
+  run_cmd systemctl restart evebox.service
+}
+
+install_native_crowdsec() {
+  log "Installing CrowdSec Engine natively (without local firewall bouncer)..."
+  local cs_suite="noble"
+  if [[ "$DRY_RUN" != "true" ]]; then
+    cs_suite="$(resolve_crowdsec_repo_suite)"
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://packagecloud.io/crowdsec/crowdsec/gpgkey" | gpg --dearmor --yes -o /etc/apt/keyrings/crowdsec.gpg
+    chmod a+r /etc/apt/keyrings/crowdsec.gpg
+    printf 'deb [signed-by=/etc/apt/keyrings/crowdsec.gpg] https://packagecloud.io/crowdsec/crowdsec/%s/ %s main\n' \
+      "$OS_ID" "$cs_suite" > /etc/apt/sources.list.d/crowdsec.list
+    apt-get update
+    apt-get install -y --no-install-recommends crowdsec
+    cscli collections install crowdsecurity/suricata crowdsecurity/whitelist-good-actors || true
+  else
+    log "[DRY-RUN] Would add PackageCloud CrowdSec repo ($OS_ID/$OS_CODENAME -> fallback noble), install crowdsec, and install crowdsecurity/suricata"
+  fi
+
+  grant_suricata_log_read_access "crowdsec"
+  write_crowdsec_pipeline "/etc/crowdsec"
+
+  run_cmd systemctl daemon-reload
+  run_cmd systemctl enable crowdsec.service
+  run_cmd systemctl restart crowdsec.service
+}
+
 install_native() {
   log "Installing Suricata 8 natively on $OS_PRETTY..."
   export DEBIAN_FRONTEND=noninteractive
@@ -619,8 +828,15 @@ EOF
     --set app-layer.protocols.tls.ja4-fingerprints=yes \
     --set app-layer.protocols.tls.ja3-fingerprints=yes
 
-  if [[ "$DRY_RUN" != "true" ]] && id suricata >/dev/null 2>&1; then
-    chown -R suricata:suricata /var/log/suricata /var/lib/suricata
+  if [[ "$DRY_RUN" != "true" ]]; then
+    if id suricata >/dev/null 2>&1; then
+      chown -R suricata:suricata /var/log/suricata /var/lib/suricata
+      chmod 0750 /var/log/suricata
+      chmod 0640 /var/log/suricata/*.log /var/log/suricata/*.json 2>/dev/null || true
+    elif [[ "$WITH_EVEBOX" == "true" || "$WITH_CROWDSEC" == "true" ]]; then
+      chmod 0755 /var/log/suricata
+      chmod 0644 /var/log/suricata/*.log /var/log/suricata/*.json 2>/dev/null || true
+    fi
   fi
 
   # Daily rules update timer (reloads rules live via SIGUSR2 / systemctl reload)
@@ -656,8 +872,12 @@ EOF
 
   # Ensure SIGHUP logrotate rule exists (reopens eve.json cleanly without data loss)
   if [[ ! -f /etc/logrotate.d/suricata ]]; then
+    local create_line=""
+    if [[ "$DRY_RUN" != "true" ]] && id suricata >/dev/null 2>&1; then
+      create_line="    create 0640 suricata suricata"
+    fi
     local lr_cfg
-    lr_cfg="$(cat <<'EOF'
+    lr_cfg="$(cat <<EOF
 /var/log/suricata/*.log /var/log/suricata/*.json {
     daily
     rotate 7
@@ -665,6 +885,7 @@ EOF
     notifempty
     compress
     delaycompress
+${create_line}
     sharedscripts
     postrotate
         systemctl kill -s HUP suricata.service >/dev/null 2>&1 || true
@@ -679,6 +900,13 @@ EOF
   run_cmd systemctl enable --now suricata-update.timer
   run_cmd systemctl enable suricata.service
   run_cmd systemctl restart suricata.service
+
+  if [[ "$WITH_EVEBOX" == "true" ]]; then
+    install_native_evebox
+  fi
+  if [[ "$WITH_CROWDSEC" == "true" ]]; then
+    install_native_crowdsec
+  fi
 }
 
 ensure_docker() {
@@ -748,20 +976,7 @@ install_docker_stack() {
   ensure_yaml_include "$etc_dir/suricata.yaml" "/etc/suricata/mikrotik-sensor.yaml"
 
   if [[ "$WITH_EVEBOX" == "true" ]]; then
-    local evebox_cfg
-    evebox_cfg="$(cat <<EOF
-data-directory: /var/lib/evebox
-database:
-  type: sqlite
-  retention:
-    days: $EVEBOX_RETENTION_DAYS
-input:
-  enabled: true
-  paths:
-    - "/var/log/suricata/eve.json"
-EOF
-)"
-    write_file_content "$STACK_DIR/evebox.yaml" "0644" "$evebox_cfg"
+    write_evebox_yaml "$STACK_DIR/evebox.yaml" "false"
   fi
 
   if [[ "$WITH_CROWDSEC" == "true" ]]; then
@@ -772,67 +987,7 @@ EOF
       docker run --rm -v "$cs_cfg_dir:/mnt/cs" --entrypoint /bin/sh "$CROWDSEC_IMAGE" \
         -c 'cp -an /etc/crowdsec/. /mnt/cs/'
     fi
-
-    local acquis_cfg
-    acquis_cfg="$(cat <<'EOF'
-filenames:
-  - /var/log/suricata/eve.json
-labels:
-  type: suricata
-EOF
-)"
-    write_file_content "$cs_cfg_dir/acquis.d/suricata.yaml" "0644" "$acquis_cfg"
-
-    if [[ -n "$INGEST_URL" ]]; then
-      local headers_block="  Content-Type: application/json"
-      if [[ -n "$INGEST_TOKEN_FILE" && "$DRY_RUN" != "true" ]]; then
-        local token_val
-        token_val="$(tr -d '\r\n' < "$INGEST_TOKEN_FILE")"
-        headers_block+=$'\n'"  Authorization: \"Bearer ${token_val}\""
-      elif [[ -n "$INGEST_TOKEN_FILE" ]]; then
-        headers_block+=$'\n'"  Authorization: \"Bearer <FROM_TOKEN_FILE>\""
-      fi
-
-      local http_notif
-      http_notif="$(cat <<EOF
-type: http
-name: mikrotik_mcp_ingest
-log_level: info
-format: |
-  {
-    "version": 1,
-    "source": "crowdsec-lapi",
-    "alerts": {{ . | toJson }}
-  }
-url: $INGEST_URL
-method: POST
-headers:
-${headers_block}
-timeout: 10s
-EOF
-)"
-      write_file_content "$cs_cfg_dir/notifications/http.yaml" "0600" "$http_notif"
-
-      if [[ "$DRY_RUN" != "true" && -f "$cs_cfg_dir/profiles.yaml" ]] && ! grep -qF "mikrotik_mcp_ingest" "$cs_cfg_dir/profiles.yaml"; then
-        log "Prepending mikrotik_mcp_ingest notification to CrowdSec profiles.yaml..."
-        local prof_tmp
-        prof_tmp="$(mktemp "${cs_cfg_dir}/profiles.yaml.XXXXXX")"
-        {
-          cat <<'EOF'
-name: mikrotik_mcp_alert_forward
-filters:
-  - Alert.Remediation == true && Alert.GetScope() == "Ip"
-notifications:
-  - mikrotik_mcp_ingest
-on_success: continue
----
-EOF
-          cat "$cs_cfg_dir/profiles.yaml"
-        } > "$prof_tmp"
-        chmod 0644 "$prof_tmp"
-        mv -f -- "$prof_tmp" "$cs_cfg_dir/profiles.yaml"
-      fi
-    fi
+    write_crowdsec_pipeline "$cs_cfg_dir"
   fi
 
   local compose_content
@@ -989,12 +1144,18 @@ EOF
 }
 
 print_summary() {
+  local env_desc="VM / Bare-metal"
+  if [[ "$IS_LXC" == "true" ]]; then
+    env_desc="Proxmox/LXC CT (unprivileged=$IS_LXC_UNPRIVILEGED)"
+  fi
+
   cat <<EOF
 
 ==============================================================================
 Suricata 8 Installation Complete ($MODE mode)
 ==============================================================================
 OS:                 $OS_PRETTY
+Environment:        $env_desc
 Capture interface:  $CAPTURE_IFACE
 HOME_NET:           $HOME_NET
 Memcaps:            flow=$FLOW_MEMCAP, stream=$STREAM_MEMCAP, reassembly=$REASSEMBLY_MEMCAP
@@ -1006,8 +1167,20 @@ EOF
 Config:             /etc/suricata/suricata.yaml (+ /etc/suricata/mikrotik-sensor.yaml)
 Logs:               /var/log/suricata/eve.json
 Rules:              /var/lib/suricata/rules/suricata.rules
+EveBox enabled:     $WITH_EVEBOX (https://${EVEBOX_BIND}:${EVEBOX_PORT})
+CrowdSec enabled:   $WITH_CROWDSEC
 Service check:      systemctl status suricata suricata-update.timer
 EOF
+    if [[ "$WITH_EVEBOX" == "true" ]]; then
+      cat <<EOF
+EveBox password:    journalctl -u evebox -n 40 | grep -i password
+EOF
+    fi
+    if [[ "$WITH_CROWDSEC" == "true" ]]; then
+      cat <<EOF
+CrowdSec check:     cscli metrics && cscli alerts list
+EOF
+    fi
   else
     cat <<EOF
 Compose stack:      $STACK_DIR/docker-compose.yml
@@ -1024,6 +1197,17 @@ EOF
     fi
   fi
 
+  if [[ "$IS_LXC" == "true" ]]; then
+    cat <<EOF
+
+Proxmox VE Host checklist (required for LXC CT SPAN capture):
+  - Disable MAC learning on the SPAN bridge (otherwise unicast is dropped):
+      ip link set dev <pve-span-nic> learning off promisc on
+  - Disable hardware offloads on the PVE physical SPAN NIC:
+      ethtool -K <pve-span-nic> gro off lro off tso off gso off
+EOF
+  fi
+
   cat <<EOF
 
 Next steps on MikroTik RouterOS 7:
@@ -1031,7 +1215,7 @@ Next steps on MikroTik RouterOS 7:
      vSwitch port mirror (do NOT disable FastTrack/L3HW; mirror LAN before NAT).
   2. For remote L3 mirroring without SPAN:
      /interface/vxlan/add name=vxlan-suricata vni=${VXLAN_VNI} remote-ip=<VM_IP> port=${VXLAN_PORT}
-  3. Verify offloads on VM: ethtool -k $CAPTURE_IFACE | grep -E 'generic-receive|large-receive'
+  3. Verify offloads on capture NIC: ethtool -k $CAPTURE_IFACE | grep -E 'generic-receive|large-receive'
   4. Test alert flow from behind mirrored segment: curl -fsSL http://testmyids.com
 ==============================================================================
 EOF

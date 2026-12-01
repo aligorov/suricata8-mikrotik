@@ -537,7 +537,7 @@ outputs:
         - http:
             extended: yes
         - dns:
-            version: 2
+            version: 3
         - tls:
             extended: yes
             custom: [subject, issuer, sni, version, ja3, ja3s, ja4, client_alpns]

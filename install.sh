@@ -783,15 +783,31 @@ install_native() {
       run_cmd add-apt-repository -y ppa:oisf/suricata-stable
     fi
     run_cmd apt-get update
-    run_cmd apt-get install -y suricata suricata-update
+    # ppa:oisf/suricata-stable bundles /usr/bin/suricata-update inside 'suricata';
+    # installing universe's 'suricata-update' alongside it causes a dpkg file conflict.
+    if [[ "$DRY_RUN" != "true" ]]; then
+      dpkg --configure -a >/dev/null 2>&1 || true
+    fi
+    run_cmd apt-get install -y suricata
+    if [[ "$DRY_RUN" != "true" ]] && ! command -v suricata-update >/dev/null 2>&1; then
+      run_cmd apt-get install -y suricata-update
+    fi
   elif [[ "$OS_ID" == "debian" && ( "$OS_CODENAME" == "trixie" || "$OS_CODENAME" == "sid" ) ]]; then
-    if [[ "$OS_CODENAME" == "trixie" ]] && ! grep -Rqs "trixie-backports" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
-      write_file_content "/etc/apt/sources.list.d/trixie-backports.list" "0644" \
-        "deb http://deb.debian.org/debian trixie-backports main"
-      run_cmd apt-get update
-      run_cmd apt-get install -y -t trixie-backports suricata suricata-update
+    if [[ "$OS_CODENAME" == "trixie" ]]; then
+      if ! grep -Rqs "trixie-backports" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+        write_file_content "/etc/apt/sources.list.d/trixie-backports.list" "0644" \
+          "deb http://deb.debian.org/debian trixie-backports main"
+        run_cmd apt-get update
+      fi
+      run_cmd apt-get install -y -t trixie-backports suricata
+      if [[ "$DRY_RUN" != "true" ]] && ! command -v suricata-update >/dev/null 2>&1; then
+        run_cmd apt-get install -y -t trixie-backports suricata-update
+      fi
     else
-      run_cmd apt-get install -y suricata suricata-update
+      run_cmd apt-get install -y suricata
+      if [[ "$DRY_RUN" != "true" ]] && ! command -v suricata-update >/dev/null 2>&1; then
+        run_cmd apt-get install -y suricata-update
+      fi
     fi
   fi
 

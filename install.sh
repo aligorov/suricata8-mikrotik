@@ -745,7 +745,7 @@ install_native_evebox() {
   log "Installing EveBox natively from evebox.org APT repository..."
   if [[ "$DRY_RUN" != "true" ]]; then
     install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://evebox.org/files/debian/evebox.asc" -o /etc/apt/keyrings/evebox.asc
+    curl -fsSL "https://evebox.org/files/evebox.asc" -o /etc/apt/keyrings/evebox.asc
     chmod a+r /etc/apt/keyrings/evebox.asc
     printf 'deb [signed-by=/etc/apt/keyrings/evebox.asc] https://evebox.org/files/debian stable main\n' \
       > /etc/apt/sources.list.d/evebox.list

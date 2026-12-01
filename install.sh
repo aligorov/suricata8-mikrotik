@@ -783,14 +783,19 @@ install_native() {
       run_cmd add-apt-repository -y ppa:oisf/suricata-stable
     fi
     run_cmd apt-get update
-    # ppa:oisf/suricata-stable bundles /usr/bin/suricata-update inside 'suricata';
-    # installing universe's 'suricata-update' alongside it causes a dpkg file conflict.
+    # ppa:oisf/suricata-stable bundles /usr/bin/suricata-update inside 'suricata',
+    # while Ubuntu universe also ships 'suricata-update' (causing a dpkg overwrite error).
+    # First try --no-install-recommends; if 'suricata' Depends on 'suricata-update'
+    # in this build, fall back to --force-overwrite.
     if [[ "$DRY_RUN" != "true" ]]; then
       dpkg --configure -a >/dev/null 2>&1 || true
     fi
-    run_cmd apt-get install -y suricata
+    if ! run_cmd apt-get install -y --no-install-recommends suricata; then
+      warn "Retrying suricata install with --force-overwrite for Ubuntu PPA suricata-update file overlap..."
+      run_cmd apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-overwrite" suricata
+    fi
     if [[ "$DRY_RUN" != "true" ]] && ! command -v suricata-update >/dev/null 2>&1; then
-      run_cmd apt-get install -y suricata-update
+      run_cmd apt-get install -y --no-install-recommends suricata-update
     fi
   elif [[ "$OS_ID" == "debian" && ( "$OS_CODENAME" == "trixie" || "$OS_CODENAME" == "sid" ) ]]; then
     if [[ "$OS_CODENAME" == "trixie" ]]; then

@@ -496,6 +496,9 @@ af-packet:
     defrag: yes
     use-mmap: yes
     tpacket-v3: yes
+    ring-size: 32768
+    block-size: 131072
+    use-emergency-flush: yes
 
 flow:
   memcap: $FLOW_MEMCAP
@@ -543,7 +546,6 @@ outputs:
             custom: [subject, issuer, sni, version, ja3, ja3s, ja4, client_alpns]
         - quic
         - ssh
-        - flow
         - stats:
             totals: yes
             threads: no
@@ -657,7 +659,9 @@ labels:
   type: suricata
 EOF
 )"
-  write_file_content "$cs_cfg_dir/acquis.d/suricata.yaml" "0644" "$acquis_cfg"
+  if [[ ! -f "$cs_cfg_dir/acquis.d/setup.suricata.yaml" ]]; then
+    write_file_content "$cs_cfg_dir/acquis.d/suricata.yaml" "0644" "$acquis_cfg"
+  fi
 
   if [[ -n "$INGEST_URL" ]]; then
     local headers_block="  Content-Type: application/json"
@@ -866,8 +870,34 @@ EOF
 )"
   write_file_content "/etc/default/suricata" "0644" "$default_file"
 
+  if [[ ! -f /etc/suricata/disable.conf ]]; then
+    local disable_cfg
+    disable_cfg="$(cat <<'EOF'
+# Noisy protocol / informational SIDs suppressed for MikroTik IDS
+2200121
+2033966
+2071627
+2210016
+2210044
+2016149
+2016150
+2033078
+2047702
+2047703
+2054140
+2054155
+2053281
+2039784
+2221036
+2221034
+2210054
+EOF
+)"
+    write_file_content "/etc/suricata/disable.conf" "0644" "$disable_cfg"
+  fi
+
   log "Updating Emerging Threats Open rules via suricata-update..."
-  run_cmd suricata-update
+  run_cmd suricata-update --no-test --disable-conf /etc/suricata/disable.conf
 
   log "Validating Suricata configuration (suricata -T)..."
   run_cmd suricata -T -c /etc/suricata/suricata.yaml \
@@ -895,7 +925,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/suricata-update
+ExecStart=/usr/bin/suricata-update --no-test --disable-conf /etc/suricata/disable.conf
 ExecStartPost=/bin/systemctl reload suricata.service
 EOF
 )"

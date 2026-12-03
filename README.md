@@ -128,3 +128,14 @@ docker logs evebox | grep -i password
 # Тестовый алерт из сегмента за зеркалом
 curl -fsSL http://testmyids.com
 ```
+
+
+## Подключение к `mikrotik-mcp-gateway` в 1 команду
+
+На сенсоре с установленными Suricata и CrowdSec выполните:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aligorov/suricata8-mikrotik/main/connect-mcp.sh | sudo bash -s -- http://192.168.200.2:3000 <INGEST_TOKEN>
+```
+
+Скрипт сам проверит `/healthz`, настроит `/etc/crowdsec/notifications/http.yaml` (`chmod 600`), подключит `http_default` в `/etc/crowdsec/profiles.yaml`, перезапустит `crowdsec` и выполнит тестовую отправку `cscli notifications test http_default`.
